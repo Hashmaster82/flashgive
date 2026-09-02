@@ -3,18 +3,21 @@
 """
 FlashGive - Программа учёта USB флешек в организации
 Автор: Matrix Agent
+Улучшенная версия с атомарной записью, UUID, сортировкой, экспортом и аудитом
 """
 
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
-from tkinter.scrolledtext import ScrolledText
 from datetime import datetime
 from PIL import Image, ImageTk
 import json
 import os
 import shutil
 import uuid
-from pathlib import Path
+import tempfile
+import platform
+import csv
+
 
 # Путь к файлу конфигурации приложения
 APP_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".flashgive_config.json")
@@ -26,13 +29,17 @@ class FlashGiveApp:
     def __init__(self, root):
         self.root = root
         self.root.title("FlashGive - Учёт USB флешек")
-        self.root.state('zoomed')  # Открытие на весь экран (Windows)
+        self._maximize_window()
 
         # Данные
         self.config = {}
         self.flash_drives = []
         self.employees = []
         self.photo_cache = {}  # Кэш для отображения фото
+        self._photo_cache_max = 50  # Максимум записей в кэше
+        self._search_after_id = None  # Для дебаунса поиска
+        self._sort_reverse = False
+        self._sort_column = None
 
         # Загрузка конфигурации или первичная настройка
         if not self.load_app_config():
@@ -43,6 +50,19 @@ class FlashGiveApp:
         # Создание интерфейса
         self.setup_ui()
         self.refresh_table()
+
+    def _maximize_window(self):
+        """Кроссплатформенная максимизация окна"""
+        system = platform.system()
+        try:
+            if system == 'Windows':
+                self.root.state('zoomed')
+            elif system == 'Darwin':
+                self.root.attributes('-zoomed', True)
+            else:  # Linux
+                self.root.attributes('-zoomed', True)
+        except:
+            self.root.geometry("1200x700")
 
     def load_app_config(self):
         """Загрузка конфигурации приложения"""
@@ -57,10 +77,14 @@ class FlashGiveApp:
         return False
 
     def save_app_config(self):
-        """Сохранение конфигурации приложения"""
+        """Сохранение конфигурации приложения (атомарная запись)"""
         try:
-            with open(APP_CONFIG_PATH, 'w', encoding='utf-8') as f:
+            dir_ = os.path.dirname(APP_CONFIG_PATH)
+            with tempfile.NamedTemporaryFile('w', dir=dir_ or '.', delete=False,
+                                             suffix='.tmp', encoding='utf-8') as f:
                 json.dump(self.config, f, ensure_ascii=False, indent=2)
+                tmp_path = f.name
+            os.replace(tmp_path, APP_CONFIG_PATH)
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось сохранить конфигурацию: {e}")
 
@@ -117,6 +141,10 @@ class FlashGiveApp:
             try:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     self.flash_drives = json.load(f)
+                # Добавление UUID к старым записям без него
+                for drive in self.flash_drives:
+                    if 'id' not in drive:
+                        drive['id'] = str(uuid.uuid4())
             except Exception as e:
                 print(f"Ошибка загрузки флешек: {e}")
                 self.flash_drives = []
@@ -124,12 +152,16 @@ class FlashGiveApp:
             self.flash_drives = []
 
     def save_flash_drives(self):
-        """Сохранение базы флешек"""
+        """Сохранение базы флешек (атомарная запись)"""
         filepath = self.config.get('flash_drives_file', '')
         if filepath:
             try:
-                with open(filepath, 'w', encoding='utf-8') as f:
+                dir_ = os.path.dirname(filepath)
+                with tempfile.NamedTemporaryFile('w', dir=dir_, delete=False,
+                                                 suffix='.tmp', encoding='utf-8') as f:
                     json.dump(self.flash_drives, f, ensure_ascii=False, indent=2)
+                    tmp_path = f.name
+                os.replace(tmp_path, filepath)
             except Exception as e:
                 messagebox.showerror("Ошибка", f"Не удалось сохранить данные: {e}")
 
@@ -147,77 +179,85 @@ class FlashGiveApp:
             self.employees = []
 
     def save_employees(self):
-        """Сохранение списка сотрудников"""
+        """Сохранение списка сотрудников (атомарная запись)"""
         filepath = self.config.get('employees_file', '')
         if filepath:
             try:
-                with open(filepath, 'w', encoding='utf-8') as f:
+                dir_ = os.path.dirname(filepath)
+                with tempfile.NamedTemporaryFile('w', dir=dir_, delete=False,
+                                                 suffix='.tmp', encoding='utf-8') as f:
                     json.dump(self.employees, f, ensure_ascii=False, indent=2)
+                    tmp_path = f.name
+                os.replace(tmp_path, filepath)
             except Exception as e:
-                messagebox.showerror("Ошибка", f"Не удалось сохранить сотрудников: {e}")
+                messagebox.showerror("Ошибка", f"Не удалось сохранить список сотрудников: {e}")
 
     def setup_ui(self):
-        """Создание пользовательского интерфейса"""
-        # Главный контейнер
+        """Создание интерфейса"""
+        # Главное меню
+        menubar = tk.Menu(self.root)
+        self.root.config(menu=menubar)
+
+        # Меню "Файл"
+        file_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Файл", menu=file_menu)
+        file_menu.add_command(label="Экспорт в CSV", command=self.export_csv)
+        file_menu.add_command(label="Экспорт в PDF", command=self.export_pdf)
+        file_menu.add_separator()
+        file_menu.add_command(label="Настройки", command=self.open_settings)
+        file_menu.add_separator()
+        file_menu.add_command(label="Выход", command=self.root.quit)
+
+        # Меню "Справочники"
+        ref_menu = tk.Menu(menubar, tearoff=0)
+        menubar.add_cascade(label="Справочники", menu=ref_menu)
+        ref_menu.add_command(label="Сотрудники", command=self.manage_employees)
+
+        # Главный фрейм
         self.main_frame = ttk.Frame(self.root, padding="10")
         self.main_frame.pack(fill=tk.BOTH, expand=True)
-
-        # Заголовок
-        title_frame = ttk.Frame(self.main_frame)
-        title_frame.pack(fill=tk.X, pady=(0, 10))
-
-        title_label = ttk.Label(
-            title_frame,
-            text="FlashGive - Учёт USB флешек",
-            font=('Segoe UI', 18, 'bold')
-        )
-        title_label.pack(side=tk.LEFT)
 
         # Панель инструментов
         toolbar = ttk.Frame(self.main_frame)
         toolbar.pack(fill=tk.X, pady=(0, 10))
 
-        ttk.Button(toolbar, text="Добавить флешку", command=self.add_flash_drive).pack(side=tk.LEFT, padx=5)
-        ttk.Button(toolbar, text="Редактировать", command=self.edit_flash_drive).pack(side=tk.LEFT, padx=5)
-        ttk.Button(toolbar, text="Удалить", command=self.delete_flash_drive).pack(side=tk.LEFT, padx=5)
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=10, fill=tk.Y)
-        ttk.Button(toolbar, text="Выдать флешку", command=self.issue_flash_drive).pack(side=tk.LEFT, padx=5)
-        ttk.Button(toolbar, text="Вернуть флешку", command=self.return_flash_drive).pack(side=tk.LEFT, padx=5)
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(side=tk.LEFT, padx=10, fill=tk.Y)
-        ttk.Button(toolbar, text="Сотрудники", command=self.manage_employees).pack(side=tk.LEFT, padx=5)
-        ttk.Button(toolbar, text="Настройки", command=self.open_settings).pack(side=tk.LEFT, padx=5)
-
         # Поиск
         search_frame = ttk.Frame(toolbar)
-        search_frame.pack(side=tk.RIGHT, padx=5)
-        ttk.Label(search_frame, text="Поиск:").pack(side=tk.LEFT)
-        self.search_var = tk.StringVar()
-        self.search_var.trace('w', lambda *args: self.refresh_table())
-        search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=30)
-        search_entry.pack(side=tk.LEFT, padx=5)
+        search_frame.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # Таблица с флешками
+        ttk.Label(search_frame, text="Поиск:").pack(side=tk.LEFT, padx=(0, 5))
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add('write', self._on_search_change)
+        search_entry = ttk.Entry(search_frame, textvariable=self.search_var, width=40)
+        search_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # Кнопки действий
+        btn_frame = ttk.Frame(toolbar)
+        btn_frame.pack(side=tk.RIGHT)
+
+        ttk.Button(btn_frame, text="➕ Добавить", command=self.add_flash_drive).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_frame, text="✏️ Редактировать", command=self.edit_flash_drive).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_frame, text="🗑️ Удалить", command=self.delete_flash_drive).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_frame, text="📤 Выдать", command=self.issue_flash_drive).pack(side=tk.LEFT, padx=2)
+        ttk.Button(btn_frame, text="📥 Вернуть", command=self.return_flash_drive).pack(side=tk.LEFT, padx=2)
+
+        # Таблица
         table_frame = ttk.Frame(self.main_frame)
         table_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Настройка колонок
-        columns = (
-            'id', 'name', 'arrival_date', 'price', 'seller',
-            'issued_to', 'issued_date', 'status', 'comment'
-        )
+        columns = ('id', 'name', 'arrival_date', 'price', 'seller', 'issued_to', 'issued_date', 'status', 'comment')
+        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', selectmode='browse')
 
-        self.tree = ttk.Treeview(table_frame, columns=columns, show='headings', height=20)
-
-        # Заголовки колонок
-        self.tree.heading('id', text='№')
-        self.tree.heading('name', text='Название')
-        self.tree.heading('arrival_date', text='Дата поступления')
-        self.tree.heading('price', text='Цена')
-        self.tree.heading('seller', text='Продавец')
-        self.tree.heading('issued_to', text='Кому выдана')
-        self.tree.heading('issued_date', text='Дата выдачи')
-        self.tree.heading('status', text='Статус')
-        self.tree.heading('comment', text='Комментарий')
+        # Заголовки колонок с сортировкой
+        self.tree.heading('id', text='№', command=lambda: self._sort_by('id'))
+        self.tree.heading('name', text='Название', command=lambda: self._sort_by('name'))
+        self.tree.heading('arrival_date', text='Дата поступления', command=lambda: self._sort_by('arrival_date'))
+        self.tree.heading('price', text='Цена', command=lambda: self._sort_by('price'))
+        self.tree.heading('seller', text='Продавец', command=lambda: self._sort_by('seller'))
+        self.tree.heading('issued_to', text='Кому выдана', command=lambda: self._sort_by('issued_to'))
+        self.tree.heading('issued_date', text='Дата выдачи', command=lambda: self._sort_by('issued_date'))
+        self.tree.heading('status', text='Статус', command=lambda: self._sort_by('status'))
+        self.tree.heading('comment', text='Комментарий', command=lambda: self._sort_by('comment'))
 
         # Ширина колонок
         self.tree.column('id', width=50, anchor='center')
@@ -256,6 +296,34 @@ class FlashGiveApp:
         self.count_label = ttk.Label(status_frame, text="Всего записей: 0")
         self.count_label.pack(side=tk.RIGHT)
 
+    def _on_search_change(self, *_):
+        """Обработчик изменения поля поиска с дебаунсом"""
+        if self._search_after_id:
+            self.root.after_cancel(self._search_after_id)
+        self._search_after_id = self.root.after(200, self.refresh_table)
+
+    def _sort_by(self, col):
+        """Сортировка таблицы по колонке"""
+        if self._sort_column == col:
+            self._sort_reverse = not self._sort_reverse
+        else:
+            self._sort_column = col
+            self._sort_reverse = False
+
+        # Сортируем список флешек
+        def sort_key(drive):
+            val = drive.get(col, '')
+            # Для числовых полей пытаемся преобразовать
+            if col in ('price', 'id'):
+                try:
+                    return float(str(val).replace(',', '.').replace(' ', ''))
+                except:
+                    return 0
+            return str(val).lower()
+
+        self.flash_drives.sort(key=sort_key, reverse=self._sort_reverse)
+        self.refresh_table()
+
     def refresh_table(self):
         """Обновление таблицы с учётом поиска"""
         # Очистка таблицы
@@ -274,7 +342,7 @@ class FlashGiveApp:
 
         for i, drive in filtered_drives:
             status = "Выдана" if drive.get('issued_to') else "На складе"
-            self.tree.insert('', tk.END, values=(
+            self.tree.insert('', tk.END, iid=drive['id'], values=(
                 i,
                 drive.get('name', ''),
                 drive.get('arrival_date', ''),
@@ -288,10 +356,24 @@ class FlashGiveApp:
 
         self.count_label.config(text=f"Всего записей: {len(self.flash_drives)} | Показано: {len(filtered_drives)}")
 
+    def _get_selected_drive(self):
+        """Получение выбранной флешки по UUID"""
+        selection = self.tree.selection()
+        if not selection:
+            return None, None
+        
+        drive_id = selection[0]  # iid = drive['id']
+        for i, drive in enumerate(self.flash_drives):
+            if drive.get('id') == drive_id:
+                return i, drive
+        return None, None
+
     def add_flash_drive(self):
         """Добавление новой флешки"""
         dialog = FlashDriveDialog(self.root, "Добавить флешку", self.config, self.employees)
         if dialog.result:
+            dialog.result['id'] = str(uuid.uuid4())  # Генерация UUID
+            dialog.result.setdefault('history', [])
             self.flash_drives.append(dialog.result)
             self.save_flash_drives()
             self.refresh_table()
@@ -299,117 +381,97 @@ class FlashGiveApp:
 
     def edit_flash_drive(self):
         """Редактирование выбранной флешки"""
-        selection = self.tree.selection()
-        if not selection:
+        idx, drive = self._get_selected_drive()
+        if idx is None:
             messagebox.showwarning("Внимание", "Выберите флешку для редактирования")
             return
 
-        item = self.tree.item(selection[0])
-        idx = int(item['values'][0]) - 1
-
-        if 0 <= idx < len(self.flash_drives):
-            dialog = FlashDriveDialog(
-                self.root, "Редактировать флешку",
-                self.config, self.employees,
-                self.flash_drives[idx]
-            )
-            if dialog.result:
-                self.flash_drives[idx] = dialog.result
-                self.save_flash_drives()
-                self.refresh_table()
-                self.status_label.config(text=f"Обновлена флешка: {dialog.result['name']}")
+        dialog = FlashDriveDialog(
+            self.root, "Редактировать флешку",
+            self.config, self.employees,
+            drive
+        )
+        if dialog.result:
+            self.flash_drives[idx] = dialog.result
+            self.save_flash_drives()
+            self.refresh_table()
+            self.status_label.config(text=f"Обновлена флешка: {dialog.result['name']}")
 
     def delete_flash_drive(self):
         """Удаление выбранной флешки"""
-        selection = self.tree.selection()
-        if not selection:
+        idx, drive = self._get_selected_drive()
+        if idx is None:
             messagebox.showwarning("Внимание", "Выберите флешку для удаления")
             return
 
-        item = self.tree.item(selection[0])
-        idx = int(item['values'][0]) - 1
-
-        if 0 <= idx < len(self.flash_drives):
-            drive = self.flash_drives[idx]
-            if messagebox.askyesno("Подтверждение", f"Удалить флешку '{drive['name']}'?"):
-                # Удаление фото если есть
-                if drive.get('photo'):
-                    photo_path = os.path.join(self.config['photos_directory'], drive['photo'])
+        if messagebox.askyesno("Подтверждение", f"Удалить флешку '{drive['name']}'?"):
+            # Удаление фото если есть
+            if drive.get('photo'):
+                photo_path = os.path.join(self.config['photos_directory'], drive['photo'])
+                try:
                     if os.path.exists(photo_path):
-                        try:
-                            os.remove(photo_path)
-                        except:
-                            pass
+                        os.remove(photo_path)
+                except:
+                    pass
 
-                del self.flash_drives[idx]
-                self.save_flash_drives()
-                self.refresh_table()
-                self.status_label.config(text=f"Удалена флешка: {drive['name']}")
+            del self.flash_drives[idx]
+            self.save_flash_drives()
+            self.refresh_table()
+            self.status_label.config(text=f"Удалена флешка: {drive['name']}")
 
     def issue_flash_drive(self):
         """Выдача флешки сотруднику"""
-        selection = self.tree.selection()
-        if not selection:
+        idx, drive = self._get_selected_drive()
+        if idx is None:
             messagebox.showwarning("Внимание", "Выберите флешку для выдачи")
             return
 
-        item = self.tree.item(selection[0])
-        idx = int(item['values'][0]) - 1
+        if drive.get('issued_to'):
+            messagebox.showwarning("Внимание", f"Флешка уже выдана: {drive['issued_to']}")
+            return
 
-        if 0 <= idx < len(self.flash_drives):
-            drive = self.flash_drives[idx]
-
-            if drive.get('issued_to'):
-                messagebox.showwarning("Внимание", f"Флешка уже выдана: {drive['issued_to']}")
-                return
-
-            if not self.employees:
-                messagebox.showwarning("Внимание", "Список сотрудников пуст. Добавьте сотрудников в меню 'Сотрудники'.")
-                return
-
-            dialog = IssueDialog(self.root, self.employees)
-            if dialog.result:
-                drive['issued_to'] = dialog.result['employee']
-                drive['issued_date'] = dialog.result['date']
-                self.save_flash_drives()
-                self.refresh_table()
-                self.status_label.config(text=f"Флешка '{drive['name']}' выдана: {dialog.result['employee']}")
+        dialog = IssueDialog(self.root, self.employees)
+        if dialog.result:
+            drive['issued_to'] = dialog.result
+            drive['issued_date'] = datetime.now().strftime("%d.%m.%Y")
+            # Запись в историю
+            drive.setdefault('history', []).append({
+                'action': 'issued',
+                'to': dialog.result,
+                'date': datetime.now().isoformat()
+            })
+            self.save_flash_drives()
+            self.refresh_table()
+            self.status_label.config(text=f"Флешка '{drive['name']}' выдана: {dialog.result}")
 
     def return_flash_drive(self):
         """Возврат флешки на склад"""
-        selection = self.tree.selection()
-        if not selection:
+        idx, drive = self._get_selected_drive()
+        if idx is None:
             messagebox.showwarning("Внимание", "Выберите флешку для возврата")
             return
 
-        item = self.tree.item(selection[0])
-        idx = int(item['values'][0]) - 1
-
-        if 0 <= idx < len(self.flash_drives):
-            drive = self.flash_drives[idx]
-
-            if not drive.get('issued_to'):
-                messagebox.showwarning("Внимание", "Флешка не была выдана")
-                return
-
-            if messagebox.askyesno("Подтверждение", f"Вернуть флешку '{drive['name']}' от {drive['issued_to']}?"):
-                drive['issued_to'] = ''
-                drive['issued_date'] = ''
-                self.save_flash_drives()
-                self.refresh_table()
-                self.status_label.config(text=f"Флешка '{drive['name']}' возвращена на склад")
-
-    def view_flash_drive_details(self, event):
-        """Просмотр деталей флешки"""
-        selection = self.tree.selection()
-        if not selection:
+        if not drive.get('issued_to'):
+            messagebox.showwarning("Внимание", "Флешка не выдана")
             return
 
-        item = self.tree.item(selection[0])
-        idx = int(item['values'][0]) - 1
+        if messagebox.askyesno("Подтверждение", f"Вернуть флешку от '{drive['issued_to']}'?"):
+            # Запись в историю
+            drive.setdefault('history', []).append({
+                'action': 'returned',
+                'from': drive['issued_to'],
+                'date': datetime.now().isoformat()
+            })
+            drive['issued_to'] = ''
+            drive['issued_date'] = ''
+            self.save_flash_drives()
+            self.refresh_table()
+            self.status_label.config(text=f"Флешка '{drive['name']}' возвращена на склад")
 
-        if 0 <= idx < len(self.flash_drives):
-            drive = self.flash_drives[idx]
+    def view_flash_drive_details(self, event):
+        """Просмотр детальной информации о флешке"""
+        idx, drive = self._get_selected_drive()
+        if idx is not None:
             DetailsDialog(self.root, drive, self.config)
 
     def manage_employees(self):
@@ -419,22 +481,128 @@ class FlashGiveApp:
             self.employees = dialog.result
             self.save_employees()
 
+    def export_csv(self):
+        """Экспорт данных в CSV"""
+        path = filedialog.asksaveasfilename(
+            defaultextension='.csv',
+            filetypes=[('CSV файлы', '*.csv'), ('Все файлы', '*.*')],
+            title='Экспорт в CSV'
+        )
+        if not path:
+            return
+
+        try:
+            fields = ['name', 'arrival_date', 'price', 'seller', 'issued_to', 'issued_date', 'comment']
+            with open(path, 'w', newline='', encoding='utf-8-sig') as f:
+                writer = csv.DictWriter(f, fieldnames=fields, extrasaction='ignore')
+                writer.writeheader()
+                writer.writerows(self.flash_drives)
+            self.status_label.config(text=f'Экспортировано записей: {len(self.flash_drives)}')
+            messagebox.showinfo("Успех", f"Данные экспортированы в:\n{path}")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось экспортировать данные:\n{e}")
+
+    def export_pdf(self):
+        """Экспорт всех записей в PDF"""
+        path = filedialog.asksaveasfilename(
+            defaultextension='.pdf',
+            filetypes=[('PDF файлы', '*.pdf'), ('Все файлы', '*.*')],
+            title='Экспорт в PDF'
+        )
+        if not path:
+            return
+
+        try:
+            from reportlab.lib.pagesizes import A4, landscape
+            from reportlab.lib import colors
+            from reportlab.lib.units import mm
+            from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+            from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+            from reportlab.pdfbase import pdfmetrics
+            from reportlab.pdfbase.ttfonts import TTFont
+
+            # Регистрация шрифта
+            font_path = os.path.join('font', 'ChakraPetch-Regular.ttf')
+            if not os.path.exists(font_path):
+                messagebox.showerror("Ошибка", f"Файл шрифта не найден:\n{font_path}\n\nПоложите шрифт в папку 'font'")
+                return
+
+            pdfmetrics.registerFont(TTFont('ChakraPetch', font_path))
+
+            # Создание PDF
+            doc = SimpleDocTemplate(path, pagesize=landscape(A4),
+                                    leftMargin=10*mm, rightMargin=10*mm,
+                                    topMargin=15*mm, bottomMargin=15*mm)
+
+            elements = []
+            styles = getSampleStyleSheet()
+            
+            # Заголовок
+            title_style = ParagraphStyle(
+                'CustomTitle',
+                parent=styles['Heading1'],
+                fontName='ChakraPetch',
+                fontSize=16,
+                textColor=colors.HexColor('#1E222E'),
+                spaceAfter=12,
+                alignment=1  # Центр
+            )
+            
+            title = Paragraph("Реестр USB флешек FlashGive", title_style)
+            elements.append(title)
+            elements.append(Spacer(1, 10*mm))
+
+            # Таблица данных
+            data = [['№', 'Название', 'Дата', 'Цена', 'Продавец', 'Кому выдана', 'Дата выдачи', 'Статус']]
+            
+            for i, drive in enumerate(self.flash_drives, 1):
+                status = "Выдана" if drive.get('issued_to') else "На складе"
+                row = [
+                    str(i),
+                    drive.get('name', ''),
+                    drive.get('arrival_date', ''),
+                    drive.get('price', ''),
+                    drive.get('seller', ''),
+                    drive.get('issued_to', ''),
+                    drive.get('issued_date', ''),
+                    status
+                ]
+                data.append(row)
+
+            # Стили таблицы
+            table = Table(data, colWidths=[15*mm, 35*mm, 25*mm, 20*mm, 35*mm, 35*mm, 25*mm, 25*mm])
+            table.setStyle(TableStyle([
+                ('FONTNAME', (0, 0), (-1, -1), 'ChakraPetch'),
+                ('FONTSIZE', (0, 0), (-1, 0), 10),
+                ('FONTSIZE', (0, 1), (-1, -1), 8),
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1E222E')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+                ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#F5F5F5')])
+            ]))
+
+            elements.append(table)
+
+            # Сборка PDF
+            doc.build(elements)
+
+            self.status_label.config(text=f'Экспортировано в PDF: {len(self.flash_drives)} записей')
+            messagebox.showinfo("Успех", f"PDF создан:\n{path}")
+
+        except ImportError:
+            messagebox.showerror("Ошибка", "Библиотека reportlab не установлена.\n\nУстановите: pip install reportlab")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Не удалось создать PDF:\n{e}")
+
     def open_settings(self):
         """Открытие окна настроек"""
         dialog = SettingsDialog(self.root, self.config)
         if dialog.result:
-            old_config = self.config.copy()
             self.config = dialog.result
             self.save_app_config()
-
-            # Если изменилась директория, перезагрузить данные
-            if old_config.get('data_directory') != self.config.get('data_directory'):
-                # Создание папки для фото в новой директории
-                os.makedirs(self.config['photos_directory'], exist_ok=True)
-                self.load_all_data()
-                self.refresh_table()
-
-            self.status_label.config(text="Настройки сохранены")
+            messagebox.showinfo("Настройки", "Настройки сохранены.\nПерезапустите программу для применения изменений.")
 
 
 class FlashDriveDialog:
@@ -445,28 +613,31 @@ class FlashDriveDialog:
         self.config = config
         self.employees = employees
         self.photo_file = None
-        self.existing_photo = data.get('photo') if data else None
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title(title)
-        self.dialog.geometry("500x550")
+        self.dialog.geometry("500x600")
         self.dialog.resizable(False, False)
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
-        # Центрирование окна
+        # Центрирование
         self.dialog.update_idletasks()
         x = (self.dialog.winfo_screenwidth() - 500) // 2
-        y = (self.dialog.winfo_screenheight() - 550) // 2
+        y = (self.dialog.winfo_screenheight() - 600) // 2
         self.dialog.geometry(f"+{x}+{y}")
 
         main_frame = ttk.Frame(self.dialog, padding="20")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        # Поля формы
-        row = 0
+        ttk.Label(main_frame, text=title, font=('Segoe UI', 12, 'bold')).grid(
+            row=0, column=0, columnspan=2, pady=(0, 20)
+        )
 
-        ttk.Label(main_frame, text="Название флешки:*").grid(row=row, column=0, sticky='w', pady=5)
+        row = 1
+
+        # Поля ввода
+        ttk.Label(main_frame, text="Название:*").grid(row=row, column=0, sticky='w', pady=5)
         self.name_entry = ttk.Entry(main_frame, width=40)
         self.name_entry.grid(row=row, column=1, pady=5, padx=5)
         row += 1
@@ -582,20 +753,27 @@ class FlashDriveDialog:
                 new_size = (int(img.size[0] * ratio), int(img.size[1] * ratio))
                 img = img.resize(new_size, Image.Resampling.LANCZOS)
 
-            # Уменьшение цветовой палитры (конвертация в 8-bit)
-            img = img.quantize(colors=256).convert('RGB')
-
             # Генерация уникального имени файла
             filename = f"{uuid.uuid4().hex[:12]}.jpg"
             save_path = os.path.join(self.config['photos_directory'], filename)
 
             # Сохранение с оптимизацией
-            img.save(save_path, 'JPEG', quality=80, optimize=True)
+            img.save(save_path, 'JPEG', quality=82, optimize=True)
 
             return filename
         except Exception as e:
             messagebox.showerror("Ошибка", f"Не удалось обработать фото: {e}")
             return None
+
+    def _validate_date(self, text):
+        """Валидация даты"""
+        for fmt in ('%d.%m.%Y', '%Y-%m-%d', '%d/%m/%Y'):
+            try:
+                datetime.strptime(text.strip(), fmt)
+                return True
+            except ValueError:
+                continue
+        return False
 
     def save(self):
         """Сохранение данных флешки"""
@@ -610,71 +788,87 @@ class FlashDriveDialog:
             messagebox.showwarning("Внимание", "Введите дату поступления")
             return
 
-        # Обработка фото
-        photo_filename = self.existing_photo
-        if self.photo_file:
-            new_photo = self.process_photo(self.photo_file)
-            if new_photo:
-                # Удаление старого фото если было
-                if self.existing_photo:
-                    old_path = os.path.join(self.config['photos_directory'], self.existing_photo)
-                    if os.path.exists(old_path):
-                        try:
-                            os.remove(old_path)
-                        except:
-                            pass
-                photo_filename = new_photo
+        if not self._validate_date(date):
+            messagebox.showwarning("Внимание", "Неверный формат даты. Используйте: ДД.ММ.ГГГГ")
+            return
 
-        self.result = {
-            'id': self.data.get('id') if self.data else str(uuid.uuid4()),
+        result = {
             'name': name,
             'arrival_date': date,
             'price': self.price_entry.get().strip(),
             'seller': self.seller_entry.get().strip(),
             'comment': self.comment_text.get('1.0', tk.END).strip(),
-            'photo': photo_filename,
-            'issued_to': self.data.get('issued_to', '') if self.data else '',
-            'issued_date': self.data.get('issued_date', '') if self.data else ''
+            'issued_to': '',
+            'issued_date': ''
         }
 
+        # Сохранение существующих полей при редактировании
+        if self.data:
+            result['id'] = self.data.get('id', str(uuid.uuid4()))
+            result['issued_to'] = self.data.get('issued_to', '')
+            result['issued_date'] = self.data.get('issued_date', '')
+            result['history'] = self.data.get('history', [])
+            result['photo'] = self.data.get('photo', '')
+        else:
+            result['id'] = str(uuid.uuid4())
+            result['history'] = []
+            result['photo'] = ''
+
+        # Обработка фото
+        if self.photo_file:
+            # Удаление старого фото при редактировании
+            if self.data and self.data.get('photo'):
+                old_photo_path = os.path.join(self.config['photos_directory'], self.data['photo'])
+                try:
+                    if os.path.exists(old_photo_path):
+                        os.remove(old_photo_path)
+                except:
+                    pass
+
+            # Сохранение нового фото
+            photo_filename = self.process_photo(self.photo_file)
+            if photo_filename:
+                result['photo'] = photo_filename
+
+        self.result = result
         self.dialog.destroy()
 
 
 class IssueDialog:
-    """Диалог выдачи флешки"""
+    """Диалог выдачи флешки сотруднику"""
 
     def __init__(self, parent, employees):
         self.result = None
 
         self.dialog = tk.Toplevel(parent)
-        self.dialog.title("Выдача флешки")
-        self.dialog.geometry("350x180")
+        self.dialog.title("Выдать флешку")
+        self.dialog.geometry("400x200")
         self.dialog.resizable(False, False)
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
         # Центрирование
         self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() - 350) // 2
-        y = (self.dialog.winfo_screenheight() - 180) // 2
+        x = (self.dialog.winfo_screenwidth() - 400) // 2
+        y = (self.dialog.winfo_screenheight() - 200) // 2
         self.dialog.geometry(f"+{x}+{y}")
 
         main_frame = ttk.Frame(self.dialog, padding="20")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(main_frame, text="Сотрудник:").grid(row=0, column=0, sticky='w', pady=10)
-        self.employee_combo = ttk.Combobox(main_frame, values=employees, width=25, state='readonly')
-        self.employee_combo.grid(row=0, column=1, pady=10, padx=10)
-        if employees:
-            self.employee_combo.current(0)
+        ttk.Label(main_frame, text="Выдать флешку сотруднику", font=('Segoe UI', 11, 'bold')).pack(pady=(0, 20))
 
-        ttk.Label(main_frame, text="Дата выдачи:").grid(row=1, column=0, sticky='w', pady=10)
-        self.date_entry = ttk.Entry(main_frame, width=28)
-        self.date_entry.insert(0, datetime.now().strftime("%d.%m.%Y"))
-        self.date_entry.grid(row=1, column=1, pady=10, padx=10)
+        ttk.Label(main_frame, text="Выберите сотрудника:").pack(anchor='w')
+
+        self.employee_var = tk.StringVar()
+        employee_combo = ttk.Combobox(main_frame, textvariable=self.employee_var, values=employees, state='readonly', width=35)
+        employee_combo.pack(pady=10, fill=tk.X)
+
+        if employees:
+            employee_combo.current(0)
 
         btn_frame = ttk.Frame(main_frame)
-        btn_frame.grid(row=2, column=0, columnspan=2, pady=20)
+        btn_frame.pack(pady=20)
 
         ttk.Button(btn_frame, text="Выдать", command=self.save).pack(side=tk.LEFT, padx=10)
         ttk.Button(btn_frame, text="Отмена", command=self.dialog.destroy).pack(side=tk.LEFT, padx=10)
@@ -683,35 +877,30 @@ class IssueDialog:
 
     def save(self):
         """Сохранение выдачи"""
-        employee = self.employee_combo.get()
-        date = self.date_entry.get().strip()
-
+        employee = self.employee_var.get().strip()
         if not employee:
             messagebox.showwarning("Внимание", "Выберите сотрудника")
             return
 
-        if not date:
-            messagebox.showwarning("Внимание", "Введите дату выдачи")
-            return
-
-        self.result = {'employee': employee, 'date': date}
+        self.result = employee
         self.dialog.destroy()
 
 
 class DetailsDialog:
-    """Диалог просмотра деталей флешки"""
+    """Диалог просмотра детальной информации о флешке"""
 
     def __init__(self, parent, drive, config):
         self.dialog = tk.Toplevel(parent)
-        self.dialog.title(f"Флешка: {drive['name']}")
-        self.dialog.geometry("450x500")
+        self.dialog.title(f"Детали: {drive.get('name', '')}")
+        self.dialog.geometry("450x650")
         self.dialog.resizable(False, False)
         self.dialog.transient(parent)
+        self.dialog.grab_set()
 
         # Центрирование
         self.dialog.update_idletasks()
         x = (self.dialog.winfo_screenwidth() - 450) // 2
-        y = (self.dialog.winfo_screenheight() - 500) // 2
+        y = (self.dialog.winfo_screenheight() - 650) // 2
         self.dialog.geometry(f"+{x}+{y}")
 
         main_frame = ttk.Frame(self.dialog, padding="20")
@@ -720,16 +909,16 @@ class DetailsDialog:
         # Фото
         if drive.get('photo'):
             photo_path = os.path.join(config['photos_directory'], drive['photo'])
-            if os.path.exists(photo_path):
-                try:
+            try:
+                if os.path.exists(photo_path):
                     img = Image.open(photo_path)
                     img.thumbnail((200, 200))
                     photo = ImageTk.PhotoImage(img)
                     photo_label = ttk.Label(main_frame, image=photo)
                     photo_label.image = photo
                     photo_label.pack(pady=10)
-                except:
-                    pass
+            except:
+                pass
 
         # Информация
         info_frame = ttk.LabelFrame(main_frame, text="Информация", padding="10")
@@ -758,6 +947,23 @@ class DetailsDialog:
 
             comment_label = ttk.Label(comment_frame, text=drive['comment'], wraplength=380)
             comment_label.pack(fill=tk.BOTH, expand=True)
+
+        # История операций
+        if drive.get('history'):
+            history_frame = ttk.LabelFrame(main_frame, text="История", padding="10")
+            history_frame.pack(fill=tk.BOTH, expand=True, pady=10)
+
+            for entry in drive['history'][-5:]:  # Последние 5 записей
+                action_text = "Выдана" if entry['action'] == 'issued' else "Возвращена"
+                person = entry.get('to') or entry.get('from', '')
+                date_obj = datetime.fromisoformat(entry['date'])
+                date_str = date_obj.strftime("%d.%m.%Y %H:%M")
+                
+                text = f"{date_str} - {action_text}"
+                if person:
+                    text += f": {person}"
+                
+                ttk.Label(history_frame, text=text, font=('Segoe UI', 8)).pack(anchor='w', pady=2)
 
         ttk.Button(main_frame, text="Закрыть", command=self.dialog.destroy).pack(pady=10)
 
@@ -863,13 +1069,13 @@ class EmployeesDialog:
             self.refresh_list()
 
     def save(self):
-        """Сохранение списка"""
+        """Сохранение изменений"""
         self.result = self.employees
         self.dialog.destroy()
 
 
 class SettingsDialog:
-    """Диалог настроек"""
+    """Диалог настроек приложения"""
 
     def __init__(self, parent, config):
         self.result = None
@@ -877,42 +1083,44 @@ class SettingsDialog:
 
         self.dialog = tk.Toplevel(parent)
         self.dialog.title("Настройки")
-        self.dialog.geometry("550x250")
+        self.dialog.geometry("500x250")
         self.dialog.resizable(False, False)
         self.dialog.transient(parent)
         self.dialog.grab_set()
 
         # Центрирование
         self.dialog.update_idletasks()
-        x = (self.dialog.winfo_screenwidth() - 550) // 2
+        x = (self.dialog.winfo_screenwidth() - 500) // 2
         y = (self.dialog.winfo_screenheight() - 250) // 2
         self.dialog.geometry(f"+{x}+{y}")
 
         main_frame = ttk.Frame(self.dialog, padding="20")
         main_frame.pack(fill=tk.BOTH, expand=True)
 
-        ttk.Label(main_frame, text="Папка с данными:").grid(row=0, column=0, sticky='w', pady=10)
+        ttk.Label(main_frame, text="Настройки приложения", font=('Segoe UI', 11, 'bold')).pack(pady=(0, 20))
+
+        # Путь к данным
+        ttk.Label(main_frame, text="Папка данных:").pack(anchor='w')
 
         path_frame = ttk.Frame(main_frame)
-        path_frame.grid(row=0, column=1, pady=10, padx=10, sticky='w')
+        path_frame.pack(fill=tk.X, pady=5)
 
-        self.path_entry = ttk.Entry(path_frame, width=40)
-        self.path_entry.insert(0, config.get('data_directory', ''))
-        self.path_entry.pack(side=tk.LEFT)
+        self.path_var = tk.StringVar(value=self.config.get('data_directory', ''))
+        path_entry = ttk.Entry(path_frame, textvariable=self.path_var, state='readonly')
+        path_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        ttk.Button(path_frame, text="Обзор...", command=self.browse_directory).pack(side=tk.LEFT, padx=5)
+        ttk.Button(path_frame, text="Обзор...", command=self.browse_directory).pack(side=tk.LEFT, padx=(5, 0))
 
-        # Информация о файлах
-        info_frame = ttk.LabelFrame(main_frame, text="Файлы данных", padding="10")
-        info_frame.grid(row=1, column=0, columnspan=2, pady=10, sticky='ew')
-
-        ttk.Label(info_frame, text=f"База флешек: flash_drives.json").pack(anchor='w')
-        ttk.Label(info_frame, text=f"Сотрудники: employees.json").pack(anchor='w')
-        ttk.Label(info_frame, text=f"Фотографии: папка 'photos'").pack(anchor='w')
+        # Информация
+        info_text = (
+            "\nВнимание: Изменение папки данных требует перезапуска программы.\n"
+            "Существующие данные не будут перенесены автоматически."
+        )
+        ttk.Label(main_frame, text=info_text, foreground='#666', wraplength=450).pack(pady=10)
 
         # Кнопки
         btn_frame = ttk.Frame(main_frame)
-        btn_frame.grid(row=2, column=0, columnspan=2, pady=20)
+        btn_frame.pack(pady=20)
 
         ttk.Button(btn_frame, text="Сохранить", command=self.save).pack(side=tk.LEFT, padx=10)
         ttk.Button(btn_frame, text="Отмена", command=self.dialog.destroy).pack(side=tk.LEFT, padx=10)
@@ -923,48 +1131,32 @@ class SettingsDialog:
         """Выбор папки"""
         directory = filedialog.askdirectory(
             title="Выберите папку для данных",
-            initialdir=self.config.get('data_directory', '')
+            initialdir=self.path_var.get()
         )
         if directory:
-            self.path_entry.delete(0, tk.END)
-            self.path_entry.insert(0, directory)
+            self.path_var.set(directory)
 
     def save(self):
         """Сохранение настроек"""
-        data_dir = self.path_entry.get().strip()
-
-        if not data_dir:
-            messagebox.showwarning("Внимание", "Укажите папку для данных")
+        new_dir = self.path_var.get()
+        if not new_dir or not os.path.exists(new_dir):
+            messagebox.showwarning("Внимание", "Выберите существующую папку")
             return
 
-        if not os.path.exists(data_dir):
-            if messagebox.askyesno("Вопрос", "Папка не существует. Создать?"):
-                try:
-                    os.makedirs(data_dir)
-                except Exception as e:
-                    messagebox.showerror("Ошибка", f"Не удалось создать папку: {e}")
-                    return
-            else:
-                return
+        self.config['data_directory'] = new_dir
+        self.config['flash_drives_file'] = os.path.join(new_dir, 'flash_drives.json')
+        self.config['employees_file'] = os.path.join(new_dir, 'employees.json')
+        self.config['photos_directory'] = os.path.join(new_dir, 'photos')
 
-        self.result = {
-            'data_directory': data_dir,
-            'flash_drives_file': os.path.join(data_dir, 'flash_drives.json'),
-            'employees_file': os.path.join(data_dir, 'employees.json'),
-            'photos_directory': os.path.join(data_dir, 'photos')
-        }
+        # Создание папки для фото если нужно
+        os.makedirs(self.config['photos_directory'], exist_ok=True)
 
+        self.result = self.config
         self.dialog.destroy()
 
 
 def main():
-    """Точка входа в приложение"""
     root = tk.Tk()
-
-    # Настройка стиля
-    style = ttk.Style()
-    style.theme_use('clam')
-
     app = FlashGiveApp(root)
     root.mainloop()
 
