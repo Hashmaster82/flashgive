@@ -8,7 +8,7 @@ echo Создание окружения FlashGive...
 python -m venv venv || goto failed
 
 :dependencies
-"%PY%" -c "import PIL.ImageTk, reportlab; assert int(PIL.__version__.split('.')[0]) >= 9" 2>nul
+"%PY%" -c "import PIL.ImageTk, reportlab, openpyxl, qrcode, defusedxml; assert int(PIL.__version__.split('.')[0]) >= 9" 2>nul
 if not errorlevel 1 goto launch
 echo Установка библиотек FlashGive...
 "%PY%" -m pip install --disable-pip-version-check -r requirements.txt || goto failed
