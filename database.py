@@ -39,10 +39,18 @@ CREATE TABLE original_photos (filename TEXT PRIMARY KEY NOT NULL);
 """
 
 
+def sqlite_uri(path, mode):
+    uri = path.as_uri()
+    # Для UNC сервер должен быть частью пути, а не authority URI SQLite.
+    if uri.startswith('file://') and not uri.startswith('file:///'):
+        uri = 'file://' + uri[len('file:'):]
+    return f'{uri}?mode={mode}'
+
+
 @contextmanager
 def connection(path, write=False):
     # mode=rw не позволяет создать пустой файл вместо исчезнувшей базы.
-    db = sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, isolation_level=None)
+    db = sqlite3.connect(sqlite_uri(path, 'rw'), uri=True, isolation_level=None)
     try:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')

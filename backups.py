@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
+from database import sqlite_uri
 
 KEEP_BACKUPS = 10
 ARCHIVE_NAME = re.compile(r'flashgive-\d{8}-\d{6}-\d{6}-[a-f0-9]{32}\.zip')
@@ -24,7 +25,7 @@ def backup(database, backups, photos, drives):
             # Отдельное соединение читает последнее зафиксированное состояние.
             with tempfile.TemporaryDirectory(dir=backups) as folder:
                 snapshot = Path(folder) / database.name
-                with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as src:
+                with closing(sqlite3.connect(sqlite_uri(database, 'ro'), uri=True)) as src:
                     with closing(sqlite3.connect(snapshot)) as dst:
                         src.backup(dst)
                 z.write(snapshot, database.name)

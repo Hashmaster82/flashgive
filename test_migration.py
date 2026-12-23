@@ -3,7 +3,8 @@
 import json
 import sqlite3
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from database import sqlite_uri
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -14,6 +15,12 @@ from storage import Storage
 
 
 class MigrationTests(unittest.TestCase):
+    def test_unc_uri(self):
+        path = PureWindowsPath('//server/share/USB #1/flashgive.db')
+        for mode in ('ro', 'rw'):
+            self.assertEqual(sqlite_uri(path, mode),
+                             f'file:////server/share/USB%20%231/flashgive.db?mode={mode}')
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
